@@ -1,0 +1,40 @@
+import { NextResponse } from "next/server";
+import { requireSuperAdminContext } from "@/lib/auth";
+import { approveOrder } from "@/lib/orders";
+
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+
+export async function POST(request, { params }) {
+  const context = await requireSuperAdminContext();
+  if (!context.ok) {
+    return NextResponse.json({ error: context.error }, { status: context.status });
+  }
+
+  let body = {};
+  try {
+    body = await request.json();
+  } catch {
+    body = {};
+  }
+
+  const result = await approveOrder(params.id, body.utr || null);
+  if (!result.ok) {
+    return NextResponse.json({ error: result.error }, { status: result.status });
+  }
+
+  return NextResponse.json({
+    success: true,
+    already_processed: result.alreadyProcessed,
+    status: result.order.status,
+    utr: result.order.utr,
+    webhook: result.webhook
+      ? {
+          delivered: result.webhook.delivered,
+          skipped: result.webhook.skipped,
+          response_code: result.webhook.responseCode,
+          error: result.webhook.error,
+        }
+      : null,
+  });
+}
