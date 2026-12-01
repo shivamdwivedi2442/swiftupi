@@ -16,6 +16,7 @@ import {
   Lock,
   LogOut,
   MessageSquare,
+  QrCode,
   RefreshCcw,
   RotateCw,
   Send,
@@ -32,6 +33,7 @@ const tabs = [
   { id: "orders", label: "Orders", icon: FileText },
   { id: "credentials", label: "Credentials", icon: KeyRound },
   { id: "personal", label: "Personal UPI", icon: Smartphone, personal: true },
+  { id: "personal-qr", label: "Personal QR", icon: QrCode, href: "/dashboard/personal-setup" },
   { id: "support", label: "Support Tickets", icon: MessageSquare },
   { id: "logs", label: "Webhook Logs", icon: Webhook },
 ];
@@ -475,7 +477,13 @@ export default function MerchantDashboard({
               return (
                 <button
                   key={item.id}
-                  onClick={() => setTab(item.id)}
+                  onClick={() => {
+                    if (item.href) {
+                      router.push(item.href);
+                      return;
+                    }
+                    setTab(item.id);
+                  }}
                   className={`-mb-px flex items-center gap-2 border-b-2 px-4 py-3 text-sm font-bold transition-colors ${
                     tab === item.id
                       ? "border-primary text-primary"

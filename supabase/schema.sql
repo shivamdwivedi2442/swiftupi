@@ -204,14 +204,15 @@ declare
   v_email text := coalesce(new.email, '');
   v_full_name text := coalesce(
     new.raw_user_meta_data->>'full_name',
-    new.raw_user_meta_data->>'name',
-    split_part(coalesce(new.email, ''), '@', 1)
+    new.raw_user_meta_data->>'user_name',
+    split_part(new.email, '@', 1),
+    'User'
   );
   v_existing public.merchants;
 begin
   insert into public.profiles (id, email, full_name)
   values (new.id, v_email, v_full_name)
-  on conflict (id) do update set email = excluded.email;
+  on conflict (id) do nothing;
 
   select * into v_existing
   from public.merchants
@@ -224,7 +225,13 @@ begin
         email = v_email,
         business_name = case when coalesce(business_name, '') = '' then v_full_name else business_name end,
         sms_webhook_secret = coalesce(sms_webhook_secret, encode(gen_random_bytes(24), 'hex'))
-    where id = v_existing.id;
+    where id = v_existing.id
+      and not exists (
+        select 1
+        from public.merchants m
+        where m.id <> v_existing.id
+          and (lower(m.email) = lower(v_email) or m.user_id = new.id)
+      );
   else
     insert into public.merchants (
       user_id, email, business_name, upi_id, upi_mode,
@@ -236,7 +243,8 @@ begin
       encode(gen_random_bytes(32), 'hex'),
       encode(gen_random_bytes(24), 'hex'),
       true
-    );
+    )
+    on conflict do nothing;
   end if;
 
   return new;
@@ -414,4 +422,9 @@ for all using (public.is_super_admin()) with check (public.is_super_admin());
 --   update public.profiles set role = 'super_admin' where email = 'you@example.com';
 -- Or set SUPER_ADMIN_EMAILS in the app environment; matching accounts are
 -- promoted automatically after signup / OAuth callback.
+-- ---------------------------------------------------------------------------
+
+-- ---------------------------------------------------------------------------
+-- Personal UPI QR (auto-verify via Gmail) is an additive migration.
+-- Run supabase/personal_upi.sql after this file to enable it.
 -- ---------------------------------------------------------------------------
