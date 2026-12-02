@@ -1,12 +1,13 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { KeyRound, Loader2, Lock, Mail } from "lucide-react";
 import AuthShell from "./AuthShell";
 import OAuthButtons from "./OAuthButtons";
 import TurnstileBox from "./TurnstileBox";
+import { getSupabaseBrowser } from "@/lib/supabase/client";
 
 export default function LoginForm({ initialError = "" }) {
   const router = useRouter();
@@ -32,6 +33,46 @@ export default function LoginForm({ initialError = "" }) {
     router.replace("/dashboard");
     router.refresh();
   };
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const hash = window.location.hash;
+    if (!hash) return;
+
+    const params = new URLSearchParams(hash.replace(/^#/, ""));
+    const hashError = params.get("error_description") || params.get("error");
+    if (hashError) {
+      setError(hashError);
+      window.history.replaceState(null, "", window.location.pathname + window.location.search);
+      return;
+    }
+
+    const accessToken = params.get("access_token");
+    if (!accessToken) return;
+
+    let active = true;
+    (async () => {
+      try {
+        const supabase = getSupabaseBrowser();
+        const { error: sessionError } = await supabase.auth.setSession({
+          access_token: accessToken,
+          refresh_token: params.get("refresh_token") || "",
+        });
+        if (sessionError) throw sessionError;
+        if (!active) return;
+        window.history.replaceState(null, "", window.location.pathname + window.location.search);
+        window.location.assign("/dashboard");
+      } catch (sessionError) {
+        if (active) {
+          setError(sessionError instanceof Error ? sessionError.message : "OAuth sign-in failed");
+        }
+      }
+    })();
+
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const verifyForOAuth = async () => {
     if (!turnstileToken) {
