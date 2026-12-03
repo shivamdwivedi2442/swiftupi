@@ -139,7 +139,7 @@ export async function allocatePersonalOrder({
     .from("personal_payment_orders")
     .select("unique_amount")
     .eq("user_id", userId)
-    .eq("status", "pending");
+    .in("status", ["pending", "verifying"]);
 
   if (lockError) {
     return { ok: false, status: 500, error: "Could not check locked payment amounts" };
@@ -221,18 +221,24 @@ export async function confirmPersonalOrderByAmount({ userId, amountPaise, utr })
   const nowIso = new Date().toISOString();
   const amount = paiseToAmountString(amountPaise);
 
-  const { data: order, error } = await supabase
+  const { data: activeOrders, error } = await supabase
     .from("personal_payment_orders")
     .select("*")
     .eq("user_id", userId)
     .eq("unique_amount", amount)
-    .eq("status", "pending")
-    .gt("expires_at", nowIso)
-    .maybeSingle();
+    .in("status", ["pending", "verifying"])
+    .order("created_at", { ascending: false })
+    .limit(5);
 
   if (error) {
     return { ok: false, status: 500, error: "Could not look up the matching order" };
   }
+
+  // A verifying order may have outlived the payment window but still deserves
+  // confirmation when a delayed Gmail alert finally arrives.
+  const order = (activeOrders || []).find(
+    (row) => row.status === "verifying" || new Date(row.expires_at).getTime() > Date.now(),
+  );
 
   if (!order) {
     return { ok: false, status: 404, error: "No matching pending order found" };
@@ -243,19 +249,26 @@ export async function confirmPersonalOrderByAmount({ userId, amountPaise, utr })
     .update({
       status: "confirmed",
       confirmed_at: nowIso,
-      utr_or_ref: utr ? String(utr) : null,
+      utr_or_ref: utr ? String(utr) : order.utr_or_ref || null,
     })
     .eq("id", order.id)
-    .eq("status", "pending")
+    .in("status", ["pending", "verifying"])
     .select("*")
     .maybeSingle();
 
   if (updateError) {
+    if (updateError.code === "23505") {
+      return {
+        ok: false,
+        status: 409,
+        error: "This UTR is already linked to another order",
+      };
+    }
     return { ok: false, status: 500, error: "Failed to confirm the order" };
   }
 
   if (!updated) {
-    return { ok: false, status: 409, error: "Order is no longer pending" };
+    return { ok: false, status: 409, error: "Order is no longer awaiting payment" };
   }
 
   return { ok: true, order: updated };
@@ -277,7 +290,7 @@ export async function rejectPersonalOrder(orderId) {
     return { ok: true, order, alreadyProcessed: true };
   }
 
-  if (order.status !== "pending") {
+  if (!["pending", "verifying"].includes(order.status)) {
     return {
       ok: false,
       status: 409,
@@ -289,7 +302,7 @@ export async function rejectPersonalOrder(orderId) {
     .from("personal_payment_orders")
     .update({ status: "rejected" })
     .eq("id", orderId)
-    .eq("status", "pending")
+    .in("status", ["pending", "verifying"])
     .select("*")
     .maybeSingle();
 
@@ -298,7 +311,140 @@ export async function rejectPersonalOrder(orderId) {
   }
 
   if (!data) {
-    return { ok: false, status: 409, error: "Order is no longer pending" };
+    return { ok: false, status: 409, error: "Order is no longer awaiting payment" };
+  }
+
+  return { ok: true, order: data, alreadyProcessed: false };
+}
+
+export async function submitPersonalOrderUtr({ orderId, utr }) {
+  if (!orderId) return { ok: false, status: 400, error: "Order id is required" };
+
+  const normalized = String(utr || "").trim();
+  if (!/^\d{12}$/.test(normalized)) {
+    return {
+      ok: false,
+      status: 400,
+      error: "Enter a valid 12-digit UPI reference / UTR number",
+    };
+  }
+
+  const supabase = getSupabaseAdmin();
+  const { data: order } = await supabase
+    .from("personal_payment_orders")
+    .select("*")
+    .eq("id", orderId)
+    .maybeSingle();
+
+  if (!order) return { ok: false, status: 404, error: "Order not found" };
+
+  const current = await expirePersonalOrderIfNeeded(order);
+
+  if (current.status === "confirmed") {
+    return { ok: true, order: current, alreadyProcessed: true };
+  }
+
+  if (!["pending", "verifying"].includes(current.status)) {
+    return { ok: false, status: 409, error: `Order is already ${current.status}` };
+  }
+
+  if (current.status === "verifying" && current.utr_or_ref && current.utr_or_ref !== normalized) {
+    return {
+      ok: false,
+      status: 409,
+      error: "A different UTR is already awaiting verification for this order",
+    };
+  }
+
+  const { data: used } = await supabase
+    .from("personal_payment_orders")
+    .select("id")
+    .eq("utr_or_ref", normalized)
+    .neq("status", "rejected")
+    .neq("id", orderId)
+    .limit(1)
+    .maybeSingle();
+
+  if (used) {
+    return {
+      ok: false,
+      status: 409,
+      error: "This UTR has already been submitted for another order",
+    };
+  }
+
+  const { data: updated, error: updateError } = await supabase
+    .from("personal_payment_orders")
+    .update({ utr_or_ref: normalized, status: "verifying" })
+    .eq("id", orderId)
+    .in("status", ["pending", "verifying"])
+    .select("*")
+    .maybeSingle();
+
+  if (updateError) {
+    if (updateError.code === "23505") {
+      return {
+        ok: false,
+        status: 409,
+        error: "This UTR has already been submitted for another order",
+      };
+    }
+    return { ok: false, status: 500, error: "Failed to submit the UTR" };
+  }
+
+  if (!updated) {
+    return { ok: false, status: 409, error: "Order is no longer awaiting payment" };
+  }
+
+  return { ok: true, order: updated, alreadyProcessed: false };
+}
+
+export async function confirmPersonalOrderById({ orderId, userId }) {
+  if (!orderId || !userId) {
+    return { ok: false, status: 400, error: "Order id is required" };
+  }
+
+  const supabase = getSupabaseAdmin();
+  const { data: order } = await supabase
+    .from("personal_payment_orders")
+    .select("*")
+    .eq("id", orderId)
+    .eq("user_id", userId)
+    .maybeSingle();
+
+  if (!order) return { ok: false, status: 404, error: "Order not found" };
+
+  if (order.status === "confirmed") {
+    return { ok: true, order, alreadyProcessed: true };
+  }
+
+  if (!["pending", "verifying"].includes(order.status)) {
+    return { ok: false, status: 409, error: `Order is already ${order.status}` };
+  }
+
+  const nowIso = new Date().toISOString();
+  const { data, error } = await supabase
+    .from("personal_payment_orders")
+    .update({ status: "confirmed", confirmed_at: nowIso })
+    .eq("id", orderId)
+    .eq("user_id", userId)
+    .in("status", ["pending", "verifying"])
+    .select("*")
+    .maybeSingle();
+
+  if (error) {
+    if (error.code === "23505") {
+      return {
+        ok: false,
+        status: 409,
+        error: "This UTR is already linked to another order",
+      };
+    }
+    return { ok: false, status: 500, error: "Failed to confirm the order" };
+  }
+
+  if (!data) {
+    return { ok: false, status: 409, error: "Order is no longer awaiting payment" };
   }
 
   return { ok: true, order: data, alreadyProcessed: false };

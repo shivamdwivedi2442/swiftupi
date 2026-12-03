@@ -38,6 +38,9 @@ export default function PersonalCheckoutClient({ order }) {
   const [cancelling, setCancelling] = useState(false);
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState("");
+  const [utr, setUtr] = useState("");
+  const [submittedUtr, setSubmittedUtr] = useState(order.utr_or_ref || "");
+  const [submittingUtr, setSubmittingUtr] = useState(false);
 
   const expired = status === "expired" || (status === "pending" && secondsLeft <= 0);
   const formattedAmount = useMemo(
@@ -66,7 +69,10 @@ export default function PersonalCheckoutClient({ order }) {
         });
         if (!response.ok) return;
         const data = await response.json();
-        if (active && data.order?.status) setStatus(data.order.status);
+        if (active && data.order?.status) {
+          setStatus(data.order.status);
+          if (data.order.utr_or_ref) setSubmittedUtr(data.order.utr_or_ref);
+        }
       } catch {
         // Network hiccups are ignored; the next poll retries.
       }
@@ -120,6 +126,38 @@ export default function PersonalCheckoutClient({ order }) {
     }
   };
 
+  const submitUtr = async (event) => {
+    event.preventDefault();
+    setError("");
+
+    const value = utr.trim();
+    if (!/^\d{12}$/.test(value)) {
+      setError("Enter a valid 12-digit UPI reference / UTR number.");
+      return;
+    }
+
+    setSubmittingUtr(true);
+    try {
+      const response = await fetch("/api/personal/submit-utr", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ order_id: order.id, utr: value }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        const message = Array.isArray(data.error) ? data.error[0]?.message : data.error;
+        setError(message || "Could not submit the UTR.");
+        return;
+      }
+      setSubmittedUtr(data.utr_or_ref || value);
+      setStatus(data.status || "verifying");
+    } catch {
+      setError("Network error. Please try again.");
+    } finally {
+      setSubmittingUtr(false);
+    }
+  };
+
   return (
     <div className="flex min-h-screen items-center justify-center bg-background px-4 py-10">
       <motion.div
@@ -138,9 +176,11 @@ export default function PersonalCheckoutClient({ order }) {
                   ? "border-emerald-500/20 bg-emerald-500/10 text-emerald-500"
                   : status === "rejected"
                     ? "border-red-500/20 bg-red-500/10 text-red-500"
-                    : expired
-                      ? "border-zinc-500/20 bg-zinc-500/10 text-zinc-400"
-                      : "border-orange-500/20 bg-orange-500/10 text-orange-500"
+                    : status === "verifying"
+                      ? "border-sky-500/20 bg-sky-500/10 text-sky-400"
+                      : expired
+                        ? "border-zinc-500/20 bg-zinc-500/10 text-zinc-400"
+                        : "border-orange-500/20 bg-orange-500/10 text-orange-500"
               }`}
             >
               <Clock size={14} />
@@ -148,9 +188,11 @@ export default function PersonalCheckoutClient({ order }) {
                 ? "PAID"
                 : status === "rejected"
                   ? "CANCELLED"
-                  : expired
-                    ? "EXPIRED"
-                    : formatTime(secondsLeft)}
+                  : status === "verifying"
+                    ? "VERIFYING"
+                    : expired
+                      ? "EXPIRED"
+                      : formatTime(secondsLeft)}
             </span>
           </div>
 
@@ -174,7 +216,7 @@ export default function PersonalCheckoutClient({ order }) {
                 <CheckCircle2 size={48} className="text-primary" />
               </div>
               <h2 className="mb-2 text-2xl font-bold">Payment Confirmed!</h2>
-              <p className="text-muted">Your payment was verified automatically.</p>
+              <p className="text-muted">Your payment has been confirmed.</p>
               {order.utr_or_ref && (
                 <p className="mt-3 font-mono text-xs text-muted">Ref {order.utr_or_ref}</p>
               )}
@@ -229,14 +271,77 @@ export default function PersonalCheckoutClient({ order }) {
                 <span>Open in UPI App</span>
               </a>
 
+              {status === "verifying" ? (
+                <div className="mt-4 w-full rounded-2xl border border-sky-500/20 bg-sky-500/10 p-5 text-center">
+                  <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-full bg-sky-500/15">
+                    <Loader2 size={24} className="animate-spin text-sky-400" />
+                  </div>
+                  <h2 className="text-base font-bold text-sky-300">
+                    UTR Submitted — Verifying your payment...
+                  </h2>
+                  <p className="mt-1 text-xs text-muted">
+                    We&apos;re waiting for the receiver to verify your payment. This page updates
+                    automatically.
+                  </p>
+                  {submittedUtr && (
+                    <div className="mt-3 inline-flex items-center gap-2 rounded-full border border-sky-500/20 bg-background px-3 py-1.5 font-mono text-xs tracking-widest text-sky-300">
+                      UTR {submittedUtr}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <form
+                  onSubmit={submitUtr}
+                  className="mt-4 w-full rounded-2xl border border-border bg-background p-4"
+                >
+                  <label
+                    htmlFor="utr"
+                    className="mb-1.5 block text-xs font-bold text-text"
+                  >
+                    Already Paid? Enter 12-digit UPI Ref / UTR No.
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      id="utr"
+                      inputMode="numeric"
+                      pattern="[0-9]*"
+                      maxLength={12}
+                      required
+                      value={utr}
+                      onChange={(event) =>
+                        setUtr(event.target.value.replace(/\D/g, "").slice(0, 12))
+                      }
+                      placeholder="123456789012"
+                      className="min-w-0 flex-1 rounded-xl border border-border bg-card px-3 py-2.5 font-mono text-sm tracking-widest outline-none focus:border-primary"
+                    />
+                    <button
+                      type="submit"
+                      disabled={submittingUtr || utr.length !== 12}
+                      className="flex items-center justify-center rounded-xl bg-primary px-4 py-2.5 text-xs font-bold text-background disabled:opacity-50"
+                    >
+                      {submittingUtr ? (
+                        <Loader2 size={16} className="animate-spin" />
+                      ) : (
+                        "Submit"
+                      )}
+                    </button>
+                  </div>
+                  <p className="mt-2 text-[10px] text-muted">
+                    Find the 12-digit reference in your UPI app payment receipt.
+                  </p>
+                </form>
+              )}
+
               <div className="mt-4 w-full rounded-2xl border border-border bg-background p-4 text-xs text-muted">
                 <div className="flex items-center justify-between border-b border-border pb-2">
                   <span>Exact amount to pay</span>
                   <span className="font-mono font-bold text-text">{formattedAmount}</span>
                 </div>
                 <div className="flex items-center justify-between pt-2">
-                  <span>Reserved until</span>
-                  <span className="font-mono font-bold text-text">{formatTime(secondsLeft)}</span>
+                  <span>{status === "verifying" ? "Status" : "Reserved until"}</span>
+                  <span className="font-mono font-bold text-text">
+                    {status === "verifying" ? "Awaiting verification" : formatTime(secondsLeft)}
+                  </span>
                 </div>
               </div>
 
@@ -255,7 +360,7 @@ export default function PersonalCheckoutClient({ order }) {
               </button>
 
               <p className="mt-3 text-center text-[11px] text-muted">
-                This page updates automatically once the payment email is detected.
+                This page updates automatically once your payment is confirmed.
               </p>
 
               {error && (

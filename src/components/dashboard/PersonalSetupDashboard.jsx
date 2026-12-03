@@ -25,6 +25,7 @@ const statusStyles = {
   rejected: "border-red-500/20 bg-red-500/10 text-red-400",
   expired: "border-zinc-500/20 bg-zinc-500/10 text-zinc-400",
   pending: "border-orange-500/20 bg-orange-500/10 text-orange-400",
+  verifying: "border-sky-500/20 bg-sky-500/10 text-sky-400",
 };
 
 function money(value) {
@@ -70,7 +71,9 @@ export default function PersonalSetupDashboard({
     [webhookUrl, config?.webhook_secret],
   );
 
-  const pendingCount = orders.filter((order) => order.status === "pending").length;
+  const pendingCount = orders.filter(
+    (order) => order.status === "pending" || order.status === "verifying",
+  ).length;
   const confirmedCount = orders.filter((order) => order.status === "confirmed").length;
 
   useEffect(() => {
@@ -235,6 +238,32 @@ export default function PersonalSetupDashboard({
     }
   };
 
+  const confirmOrder = async (order) => {
+    if (!window.confirm(`Confirm ${money(order.unique_amount)} as paid?`)) {
+      return;
+    }
+
+    setBusy(`confirm-${order.id}`);
+    try {
+      const response = await fetch("/api/personal/confirm-order", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ order_id: order.id }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        const message = Array.isArray(data.error) ? data.error[0]?.message : data.error;
+        throw new Error(message || "Could not confirm order");
+      }
+      notify("success", "Payment confirmed and the order is marked as paid.");
+      await loadOrders();
+    } catch (error) {
+      notify("error", error instanceof Error ? error.message : "Could not confirm order");
+    } finally {
+      setBusy("");
+    }
+  };
+
   return (
     <div className="min-h-screen bg-background">
       <header className="sticky top-0 z-40 border-b border-border bg-background/80 backdrop-blur-md">
@@ -275,7 +304,7 @@ export default function PersonalSetupDashboard({
         )}
 
         <div className="mb-6 grid grid-cols-1 gap-4 sm:grid-cols-3">
-          <StatCard label="Pending locks" value={String(pendingCount)} icon={<Clock size={18} />} />
+          <StatCard label="Active locks" value={String(pendingCount)} icon={<Clock size={18} />} />
           <StatCard label="Confirmed" value={String(confirmedCount)} icon={<CheckCircle2 size={18} />} />
           <StatCard
             label="Configuration"
@@ -528,7 +557,12 @@ export default function PersonalSetupDashboard({
                     </tr>
                   ) : (
                     orders.map((order) => (
-                      <tr key={order.id} className="text-xs hover:bg-white/[0.03]">
+                      <tr
+                        key={order.id}
+                        className={`text-xs hover:bg-white/[0.03] ${
+                          order.status === "verifying" ? "bg-sky-500/[0.06]" : ""
+                        }`}
+                      >
                         <td className="px-4 py-3 font-bold">{money(order.unique_amount)}</td>
                         <td className="px-4 py-3 text-muted">{money(order.base_amount)}</td>
                         <td className="px-4 py-3">
@@ -540,15 +574,34 @@ export default function PersonalSetupDashboard({
                             {order.status}
                           </span>
                         </td>
-                        <td className="px-4 py-3 font-mono text-[10px] text-muted">
-                          {order.utr_or_ref || "—"}
+                        <td className="px-4 py-3">
+                          {order.utr_or_ref ? (
+                            <div className="flex items-center gap-1.5">
+                              <span className="font-mono text-[10px] font-bold tracking-wider text-text">
+                                {order.utr_or_ref}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => copy(order.utr_or_ref, `utr-${order.id}`)}
+                                className="rounded border border-border bg-background p-1 text-muted transition-colors hover:text-text"
+                                title="Copy UTR"
+                              >
+                                <Copy size={11} />
+                              </button>
+                              {copied === `utr-${order.id}` && (
+                                <span className="text-[8px] font-bold text-primary">Copied</span>
+                              )}
+                            </div>
+                          ) : (
+                            <span className="text-muted">—</span>
+                          )}
                         </td>
                         <td className="whitespace-nowrap px-4 py-3 text-[10px] text-muted">
                           {new Date(order.expires_at).toLocaleString("en-IN")}
                         </td>
                         <td className="px-4 py-3">
                           <div className="flex justify-end gap-1.5">
-                            {order.status === "pending" ? (
+                            {["pending", "verifying"].includes(order.status) ? (
                               <>
                                 <a
                                   href={`${origin}/pay/personal/${order.id}`}
@@ -558,6 +611,14 @@ export default function PersonalSetupDashboard({
                                 >
                                   Open
                                 </a>
+                                <button
+                                  type="button"
+                                  onClick={() => confirmOrder(order)}
+                                  disabled={busy === `confirm-${order.id}`}
+                                  className="rounded-lg border border-emerald-500/20 bg-emerald-500/10 px-2 py-1 text-[9px] font-bold text-emerald-400 disabled:opacity-50"
+                                >
+                                  {busy === `confirm-${order.id}` ? "..." : "Confirm"}
+                                </button>
                                 <button
                                   type="button"
                                   onClick={() => rejectOrder(order)}
